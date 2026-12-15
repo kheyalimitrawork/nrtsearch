@@ -1049,7 +1049,8 @@ public class ShardState implements Closeable {
   }
 
   /**
-   * Warm the index from the stored warming queries. When {@link
+   * Warm the index from the stored warming queries, or from queries generated from the index schema
+   * with {@link WarmerConfig.WarmingStrategy#SCHEMA}. When {@link
    * WarmerConfig#getMaxWarmingDurationMs()} is set, startup continues once that time has passed,
    * even if a warming query is still blocked, so slow warming cannot keep a replica from ever
    * becoming ready. When this method stops waiting, it signals the warmer to stop starting new
@@ -1069,8 +1070,27 @@ public class ShardState implements Closeable {
     Warmer warmer = indexState.getWarmer();
     int parallelism = warmerConfig.getWarmingParallelism();
     int maxDurationMs = warmerConfig.getMaxWarmingDurationMs();
+    int schemaQueries = warmerConfig.getSchemaWarmingQueries();
+    WarmingTask warmingTask =
+        switch (warmerConfig.getWarmingStrategy()) {
+          case SCHEMA ->
+              (durationMs, stop) ->
+                  warmer.warmFromSchema(indexState, parallelism, schemaQueries, durationMs, stop);
+          case TEMPLATE ->
+              (durationMs, stop) ->
+                  warmer.warmFromTemplate(
+                      indexState,
+                      parallelism,
+                      warmerConfig.getTemplateSeedQueries(),
+                      schemaQueries,
+                      warmerConfig.getTemplateSchemaQueries(),
+                      durationMs,
+                      stop);
+          case S3 ->
+              (durationMs, stop) -> warmer.warmFromS3(indexState, parallelism, durationMs, stop);
+        };
     if (maxDurationMs <= 0) {
-      warmer.warmFromS3(indexState, parallelism);
+      warmingTask.warm(0, new AtomicBoolean());
       return;
     }
     // set when startup stops waiting, so the warmer starts no new queries after that
@@ -1085,7 +1105,7 @@ public class ShardState implements Closeable {
       Future<?> warmingFuture =
           warmingExecutor.submit(
               () -> {
-                warmer.warmFromS3(indexState, parallelism, maxDurationMs, stopWarming);
+                warmingTask.warm(maxDurationMs, stopWarming);
                 if (stopWarming.get()) {
                   logger.info(
                       "Background warming for index: {} finished after startup continued",
@@ -1116,6 +1136,17 @@ public class ShardState implements Closeable {
     } finally {
       warmingExecutor.shutdown();
     }
+  }
+
+  /** Warming with one of the warming strategies. */
+  @FunctionalInterface
+  private interface WarmingTask {
+    /**
+     * @param maxDurationMs stop starting new queries after this long, 0 for no limit
+     * @param stopRequested when set, stop starting new queries
+     */
+    void warm(long maxDurationMs, AtomicBoolean stopRequested)
+        throws IOException, SearchHandlerException, InterruptedException;
   }
 
   public void addRefreshListener(ReferenceManager.RefreshListener listener) {
